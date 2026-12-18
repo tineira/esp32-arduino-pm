@@ -27,7 +27,10 @@ rm -rf "$stage/esp_sr" "$stage/pioarduino-build.py" "$stage/dependencies.lock"
 cp "$lb/out/tools/esp32-arduino-libs/versions.txt" "$stage/versions.txt"
 
 # File list guard (payload only, before licences and build info are added).
-(cd "$stage" && find . -type f | sed 's|^\./||' | sort) > "$dist/files.txt"
+if [ -n "$(find "$stage" -type l)" ]; then
+  echo "package: FAIL, the built tree contains symlinks:" >&2; find "$stage" -type l >&2; exit 1
+fi
+(cd "$stage" && find . ! -type d | sed 's|^\./||' | sort) > "$dist/files.txt"
 diff "$REPO/shipped/$CORE_VERSION/files.txt" "$dist/files.txt" | grep -E '^[<>]' > "$dist/files.diff" || true
 if ! diff -u "$REPO/expected/files.diff" "$dist/files.diff"; then
   echo "package: FAIL, the file list differs from Espressif's beyond expected/files.diff" >&2
@@ -40,6 +43,12 @@ commit=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)
 {
   echo "esp32s3-libs $PM_VERSION: Arduino-ESP32 $CORE_VERSION's $TARGET libraries rebuilt with power management."
   echo "Built by https://github.com/tineira/esp32-arduino-pm at commit $commit."
+  # A release requires "Shortcuts: none" (.github/workflows/build.yml).
+  shortcuts=""
+  [ "${SKIP_BUILD:-0}" = 1 ] && shortcuts="$shortcuts SKIP_BUILD=1 (guards and packaging rerun on an existing build tree)"
+  [ "${SKIP_UPSTREAM_CHECK:-0}" = 1 ] && shortcuts="$shortcuts SKIP_UPSTREAM_CHECK=1 (reference not checked against Espressif's release)"
+  [ "${UPDATE_LOCK:-0}" = 1 ] && shortcuts="$shortcuts UPDATE_LOCK=1 (components solved without the reviewed lock)"
+  echo "Shortcuts:${shortcuts:- none}"
   echo
   echo "Inputs (pins.env):"
   grep -E '^[A-Z_]+=' "$REPO/pins.env" | sed 's/^/  /'

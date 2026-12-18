@@ -20,7 +20,7 @@ concurrency:
 jobs:
   build:
     name: Build esp32s3-libs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     steps:
       - name: Check out
@@ -50,8 +50,9 @@ jobs:
         if: always()
         run: df -h /
 
+      # A pull request from a fork still builds and runs the guards, without an artifact.
       - name: Upload
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: esp32s3-libs-pm
@@ -67,9 +68,10 @@ jobs:
 
   release:
     name: Publish the release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only a pushed tag (not workflow_dispatch on a tag ref) publishes.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -78,6 +80,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check that the tagged commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "The tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Tag a reviewed commit of main."; exit 1; }
+          echo "$GITHUB_SHA is on main"
 
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -91,20 +100,12 @@ jobs:
           [ "$GITHUB_REF_NAME" = "v$PM_VERSION" ] || { echo "Tag $GITHUB_REF_NAME is not v$PM_VERSION (pins.env)"; exit 1; }
           cd dist
           sha256sum -c "$TARGET-libs-$PM_VERSION.tar.gz.sha256"
-          python3 - "$TARGET-libs-$PM_VERSION.tar.gz" "$PM_VERSION" "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/" <<'EOF'
-          import hashlib, json, os, sys
-          archive, version, base = sys.argv[1:]
-          digest = "SHA-256:" + hashlib.sha256(open(archive, "rb").read()).hexdigest()
-          pkg = json.load(open("package_esp32_pm_index.json"))["packages"][0]
-          libs = [t for t in pkg["tools"] if t["name"] == "esp32s3-libs"]
-          assert len(libs) == 1 and libs[0]["version"] == version, libs
-          for s in libs[0]["systems"]:
-              assert s["url"] == base + archive, s["url"]
-              assert s["checksum"] == digest, s["checksum"]
-              assert int(s["size"]) == os.path.getsize(archive), s["size"]
-          assert [p["version"] for p in pkg["platforms"]] == [version]
-          print("index OK:", digest)
-          EOF
+          # A release is built with every step: no SKIP_BUILD, no SKIP_UPSTREAM_CHECK.
+          tar xzf "$TARGET-libs-$PM_VERSION.tar.gz" -O "$TARGET-libs/BUILD-INFO.txt" | grep -qx "Shortcuts: none" || {
+            echo "BUILD-INFO.txt does not say 'Shortcuts: none'"; exit 1; }
+          python3 ../scripts/check_index.py package_esp32_pm_index.json "../upstream/esp32-$CORE_VERSION.json" \
+            "$TARGET-libs-$PM_VERSION.tar.gz" "$PM_VERSION" "$TARGET" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
 
       - name: Publish
         env:
@@ -125,5 +126,10 @@ jobs:
             echo "Built by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from $GITHUB_SHA."
             echo "What differs from stock: README.md and BUILD-INFO.txt in the archive."
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "esp32 $PM_VERSION" --notes-file notes.md \
+          # Draft first with every asset, then publish: with immutable releases on, the release
+          # seals at publication with all three assets.
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "esp32 $PM_VERSION" --notes-file notes.md \
             "$a" "$a.sha256" dist/package_esp32_pm_index.json
+          n=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')
+          [ "$n" = 3 ] || { echo "The draft has $n assets, expected 3"; exit 1; }
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -10,7 +10,7 @@ set -euo pipefail
 lb=$1 dest=$2
 mkdir -p "$dest"
 names=( -iname 'LICENSE' -o -iname 'LICENSE.*' -o -iname 'LICENSE-*' -o -iname 'LICENCE*'
-        -o -iname 'COPYING' -o -iname 'COPYING.*' -o -iname 'NOTICE' -o -iname 'NOTICE.*' )
+        -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE' -o -iname 'NOTICE.*' )
 
 copy_tree() { # source dir, name under dest
   local src=$1 name=$2
@@ -25,8 +25,23 @@ copy_tree() { # source dir, name under dest
 copy_tree "$lb/esp-idf" esp-idf
 copy_tree "$lb/components/arduino" arduino-esp32
 copy_tree "$lb/components/arduino_tinyusb/tinyusb" tinyusb
+# A managed component without a licence file gets one with the SPDX id of its manifest
+# (idf_component.yml "license:"). A component with neither stops the build.
 for c in "$lb"/managed_components/*/; do
-  copy_tree "$c" "managed_components/$(basename "$c")"
+  name=$(basename "$c")
+  copy_tree "$c" "managed_components/$name"
+  if [ ! -d "$dest/managed_components/$name" ]; then
+    spdx=$(sed -n -E 's/^license:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' "$c/idf_component.yml" 2>/dev/null | head -1)
+    url=$(sed -n -E 's/^(repository|url):[[:space:]]*"?([^"]+)"?[[:space:]]*$/\2/p' "$c/idf_component.yml" 2>/dev/null | head -1)
+    if [ -z "$spdx" ]; then
+      echo "collect_licenses: FAIL, $name has no licence file and no license: in idf_component.yml" >&2
+      exit 1
+    fi
+    mkdir -p "$dest/managed_components/$name"
+    printf 'SPDX-License-Identifier: %s\n\n%s has no licence file. Its idf_component.yml declares the licence above.\nSource: %s\n' \
+      "$spdx" "$name" "${url:-unknown}" > "$dest/managed_components/$name/LICENSE.spdx"
+    echo "collect_licenses: $name has no licence file; wrote LICENSE.spdx ($spdx)"
+  fi
 done
 
 cat > "$dest/README.txt" <<'EOF'

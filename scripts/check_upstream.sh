@@ -5,7 +5,8 @@
 #
 # 1. upstream/esp32-<core>.json equals what extract_upstream.py takes from Espressif's live index.
 # 2. Espressif's esp32s3-libs-<core>.zip has the checksum and size of that entry, and its
-#    versions.txt, sdkconfig, <variant>/include/sdkconfig.h files and file list equal shipped/<core>/.
+#    versions.txt, sdkconfig, <variant>/include/sdkconfig.h files, flags/ files and file list
+#    equal shipped/<core>/.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/pins.env"
@@ -40,6 +41,12 @@ s="$REPO/shipped/$CORE_VERSION"
 cmp "$s/versions.txt" "x/$root/versions.txt"
 cmp "$s/sdkconfig" "x/$root/sdkconfig"
 for h in "$s"/sdkconfig.h/*.h; do cmp "$h" "x/$root/$(basename "$h" .h)/include/sdkconfig.h"; done
-(cd "x/$root" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > files.txt
+for f in "$s"/flags/*; do cmp "$f" "x/$root/flags/$(basename "$f")"; done
+[ "$(ls "$s/flags" | wc -l)" = "$(ls "x/$root/flags" | wc -l)" ] || { echo "check_upstream: FAIL, flags/ file count" >&2; exit 1; }
+[ -z "$(find x -type l)" ] || { echo "check_upstream: FAIL, $url contains symlinks" >&2; exit 1; }
+want=$(cd "$s/sdkconfig.h" && ls *.h | sed 's/\.h$//' | LC_ALL=C sort | tr '\n' ' ')
+have=$(cd "x/$root" && ls -d */include/sdkconfig.h | cut -d/ -f1 | LC_ALL=C sort | tr '\n' ' ')
+[ "$want" = "$have" ] || { echo "check_upstream: FAIL, memory variants: shipped/ '$want', Espressif '$have'" >&2; exit 1; }
+(cd "x/$root" && find . ! -type d | sed 's|^\./||' | LC_ALL=C sort) > files.txt
 cmp "$s/files.txt" files.txt
 echo "check_upstream: OK, shipped/$CORE_VERSION equals Espressif's $(basename "$url") (SHA-256 $sum)"
