@@ -157,6 +157,19 @@ printf '%s' "$IDF_MM" > "$venv/idf_version.txt"
   --no-binary=:all: --no-build-isolation -r "$REPO/configs/python/sdists.lock"
 check_python
 
+if [ "${UPDATE_LOCK:-0}" != 1 ]; then
+  # A lock the component manager cannot parse makes it re-solve silently and write a new one
+  # ("recreating lock file"). So load the seeded lock with the manager's own code first.
+  "$venv/bin/python" - "$LB/dependencies.lock" <<'PY'
+import sys
+from idf_component_tools.lock import LockManager
+s = LockManager(sys.argv[1]).load()
+if not s.manifest_hash or not s.dependencies:
+    sys.exit("lock: FAIL, the seeded lock has no manifest_hash or no dependencies")
+print(f"lock: OK, the component manager reads the seeded lock ({len(s.dependencies)} dependencies)")
+PY
+fi
+
 step "Build (lib-builder: ./build.sh -s -t $TARGET)"
 (
   cd "$LB"
