@@ -48,6 +48,17 @@ fetch() {
   echo "fetch: $(basename "$dir") at $sha"
 }
 
+# abbrev <dir> <versions.txt name>: in a shallow clone "git rev-parse --short" gives 7-8
+# characters; Espressif's full clones gave the lengths in versions.txt. The lib-builder writes
+# these short SHAs into versions.txt and into each sdkconfig.h (CONFIG_ARDUINO_IDF_COMMIT, a
+# string in the libraries), so use the shipped length.
+abbrev() {
+  local n
+  n=$(awk -v k="$2:" '$1 == k { print length($NF) }' "$REPO/shipped/$CORE_VERSION/versions.txt")
+  [ -n "$n" ] || { echo "abbrev: no $2 in versions.txt" >&2; exit 1; }
+  git -C "$1" config core.abbrev "$n"
+}
+
 if [ "${SKIP_UPSTREAM_CHECK:-0}" != 1 ]; then
   step "Check the shipped reference against Espressif's release"
   "$REPO/scripts/check_upstream.sh" "$WORK"
@@ -56,7 +67,9 @@ fi
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
 step "Fetch sources at the pins"
 fetch "$LB" "$LIB_BUILDER_REPO" "$LIB_BUILDER_SHA"
+abbrev "$LB" lib-builder
 fetch "$LB/components/arduino_tinyusb/tinyusb" "$TINYUSB_REPO" "$TINYUSB_SHA"
+abbrev "$LB/components/arduino_tinyusb/tinyusb" tinyusb
 # The lib-builder's own TinyUSB patches, as tools/update-components.sh applies them,
 # except that a patch that does not apply is an error here.
 for p in "$LB"/patches/tinyusb/*.diff; do
@@ -65,7 +78,9 @@ for p in "$LB"/patches/tinyusb/*.diff; do
   echo "patch: TinyUSB + $(basename "$p")"
 done
 fetch "$LB/components/arduino" "$ARDUINO_REPO" "$ARDUINO_SHA"
+abbrev "$LB/components/arduino" arduino
 fetch "$LB/esp-idf" "$IDF_REPO" "$IDF_SHA"
+abbrev "$LB/esp-idf" esp-idf
 # IDF_VER (compiled into the libraries) comes from "git describe": fetch the tag too.
 retry git -C "$LB/esp-idf" fetch -q --depth 1 origin "refs/tags/$IDF_TAG:refs/tags/$IDF_TAG"
 [ "$(git -C "$LB/esp-idf" rev-parse "$IDF_TAG^{commit}")" = "$IDF_SHA" ] || { echo "$IDF_TAG is not $IDF_SHA" >&2; exit 1; }
