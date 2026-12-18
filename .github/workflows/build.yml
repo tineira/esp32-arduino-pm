@@ -1,0 +1,135 @@
+name: Build
+
+# Builds the esp32s3 libraries on every pull request and push, with the guards in
+# scripts/build.sh. A tag v<PM_VERSION> also publishes the GitHub release.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build esp32s3-libs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends git wget curl unzip jq flex bison gperf \
+            python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev libusb-1.0-0
+
+      - name: Build, check and package
+        env:
+          WORK: ${{ runner.temp }}/work
+          DIST: ${{ github.workspace }}/dist
+        run: scripts/build.sh
+
+      - name: Disk use
+        if: always()
+        run: df -h /
+
+      # A pull request from a fork still builds and runs the guards, without an artifact.
+      - name: Upload
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: esp32s3-libs-pm
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/package_esp32_pm_index.json
+            dist/files.txt
+            dist/files.diff
+            dist/actual/
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    name: Publish the release
+    # Only a pushed tag (not workflow_dispatch on a tag ref) publishes.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check that the tagged commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "The tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Tag a reviewed commit of main."; exit 1; }
+          echo "$GITHUB_SHA is on main"
+
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: esp32s3-libs-pm
+          path: dist
+
+      - name: Check the tag, archive and index
+        run: |
+          . ./pins.env
+          [ "$GITHUB_REF_NAME" = "v$PM_VERSION" ] || { echo "Tag $GITHUB_REF_NAME is not v$PM_VERSION (pins.env)"; exit 1; }
+          cd dist
+          sha256sum -c "$TARGET-libs-$PM_VERSION.tar.gz.sha256"
+          # A release is built with every step: no SKIP_BUILD, no SKIP_UPSTREAM_CHECK.
+          tar xzf "$TARGET-libs-$PM_VERSION.tar.gz" -O "$TARGET-libs/BUILD-INFO.txt" | grep -qx "Shortcuts: none" || {
+            echo "BUILD-INFO.txt does not say 'Shortcuts: none'"; exit 1; }
+          python3 ../scripts/check_index.py package_esp32_pm_index.json "../upstream/esp32-$CORE_VERSION.json" \
+            "$TARGET-libs-$PM_VERSION.tar.gz" "$PM_VERSION" "$TARGET" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          . ./pins.env
+          a="dist/$TARGET-libs-$PM_VERSION.tar.gz"
+          {
+            echo "Arduino-ESP32 $CORE_VERSION with its $TARGET libraries rebuilt with power management and tickless idle."
+            echo
+            echo "Board manager / sketch.yaml index URL:"
+            echo
+            echo "    https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/package_esp32_pm_index.json"
+            echo
+            echo "$(basename "$a"): SHA-256 $(cut -d' ' -f1 "$a.sha256"), $(stat -c %s "$a") bytes."
+            echo
+            echo "Built by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from $GITHUB_SHA."
+            echo "What differs from stock: README.md and BUILD-INFO.txt in the archive."
+          } > notes.md
+          # Draft first with every asset, then publish: with immutable releases on, the release
+          # seals at publication with all three assets.
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "esp32 $PM_VERSION" --notes-file notes.md \
+            "$a" "$a.sha256" dist/package_esp32_pm_index.json
+          n=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')
+          [ "$n" = 3 ] || { echo "The draft has $n assets, expected 3"; exit 1; }
+          gh release edit "$GITHUB_REF_NAME" --draft=false
