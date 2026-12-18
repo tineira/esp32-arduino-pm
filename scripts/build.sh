@@ -25,13 +25,24 @@ ARCHIVE=$TARGET-libs-$PM_VERSION.tar.gz
 
 step() { echo; echo "=== $* ($(date -u '+%H:%M:%S'))"; }
 
+# retry <command...>: up to 3 tries, for network steps.
+retry() {
+  local n
+  for n in 1 2 3; do
+    "$@" && return 0
+    echo "retry: try $n of 3 failed: $*" >&2
+    sleep $((n * 15))
+  done
+  return 1
+}
+
 # fetch <dir> <url> <sha>: shallow checkout of exactly <sha>, detached.
 fetch() {
   local dir=$1 url=$2 sha=$3
   rm -rf "$dir"
   git init -q "$dir"
   git -C "$dir" remote add origin "$url"
-  git -C "$dir" fetch -q --depth 1 origin "$sha"
+  retry git -C "$dir" fetch -q --depth 1 origin "$sha"
   git -C "$dir" checkout -q --detach FETCH_HEAD
   [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || { echo "fetch: $dir is not at $sha" >&2; exit 1; }
   echo "fetch: $(basename "$dir") at $sha"
@@ -56,9 +67,9 @@ done
 fetch "$LB/components/arduino" "$ARDUINO_REPO" "$ARDUINO_SHA"
 fetch "$LB/esp-idf" "$IDF_REPO" "$IDF_SHA"
 # IDF_VER (compiled into the libraries) comes from "git describe": fetch the tag too.
-git -C "$LB/esp-idf" fetch -q --depth 1 origin "refs/tags/$IDF_TAG:refs/tags/$IDF_TAG"
+retry git -C "$LB/esp-idf" fetch -q --depth 1 origin "refs/tags/$IDF_TAG:refs/tags/$IDF_TAG"
 [ "$(git -C "$LB/esp-idf" rev-parse "$IDF_TAG^{commit}")" = "$IDF_SHA" ] || { echo "$IDF_TAG is not $IDF_SHA" >&2; exit 1; }
-git -C "$LB/esp-idf" submodule update -q --init --recursive --depth 1 --jobs 8
+retry git -C "$LB/esp-idf" submodule update -q --init --recursive --depth 1 --jobs 4
 echo "esp-idf: $(git -C "$LB/esp-idf" describe --tags --match 'v*.*')"
 
 step "Pin managed components, add the PM options"
