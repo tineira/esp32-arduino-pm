@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Build Arduino-ESP32's esp32s3 libraries with power management, check them, package them.
+#
+#   scripts/build.sh            all steps (as CI runs it)
+#
+# Environment:
+#   WORK      scratch folder (default ./work): sources, ESP-IDF tools, build tree
+#   DIST      output folder (default ./dist): archive, checksum, index, actual diffs
+#   INDEX_URL_BASE  where the archive will be downloaded from (default: this repo's
+#             GitHub release for $PM_VERSION)
+#   SKIP_UPSTREAM_CHECK=1  skip scripts/check_upstream.sh (offline rebuilds)
+#   SKIP_BUILD=1  reuse the build tree in $WORK: run only the guards, packaging and index
+#
+# Needs: git, curl, unzip, jq, python3 (+ venv), cmake, ninja, ccache, flex, bison, gperf.
+set -euo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+. "$REPO/pins.env"
+WORK=$(mkdir -p "${WORK:-$REPO/work}" && cd "${WORK:-$REPO/work}" && pwd)
+DIST=$(mkdir -p "${DIST:-$REPO/dist}" && cd "${DIST:-$REPO/dist}" && pwd)
+export IDF_TOOLS_PATH=${IDF_TOOLS_PATH:-$WORK/espressif}
+LB=$WORK/esp32-arduino-lib-builder
+SLUG=${GITHUB_REPOSITORY:-tineira/esp32-arduino-pm}
+INDEX_URL_BASE=${INDEX_URL_BASE:-https://github.com/$SLUG/releases/download/v$PM_VERSION/}
+ARCHIVE=$TARGET-libs-$PM_VERSION.tar.gz
+
+step() { echo; echo "=== $* ($(date -u '+%H:%M:%S'))"; }
+
+# fetch <dir> <url> <sha>: shallow checkout of exactly <sha>, detached.
+fetch() {
+  local dir=$1 url=$2 sha=$3
+  rm -rf "$dir"
+  git init -q "$dir"
+  git -C "$dir" remote add origin "$url"
+  git -C "$dir" fetch -q --depth 1 origin "$sha"
+  git -C "$dir" checkout -q --detach FETCH_HEAD
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || { echo "fetch: $dir is not at $sha" >&2; exit 1; }
+  echo "fetch: $(basename "$dir") at $sha"
+}
+
+if [ "${SKIP_UPSTREAM_CHECK:-0}" != 1 ]; then
+  step "Check the shipped reference against Espressif's release"
+  "$REPO/scripts/check_upstream.sh" "$WORK"
+fi
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+step "Fetch sources at the pins"
+fetch "$LB" "$LIB_BUILDER_REPO" "$LIB_BUILDER_SHA"
+fetch "$LB/components/arduino_tinyusb/tinyusb" "$TINYUSB_REPO" "$TINYUSB_SHA"
+# The lib-builder's own TinyUSB patches, as tools/update-components.sh applies them,
+# except that a patch that does not apply is an error here.
+for p in "$LB"/patches/tinyusb/*.diff; do
+  [ -e "$p" ] || continue
+  git -C "$LB/components/arduino_tinyusb/tinyusb" apply "$p"
+  echo "patch: TinyUSB + $(basename "$p")"
+done
+fetch "$LB/components/arduino" "$ARDUINO_REPO" "$ARDUINO_SHA"
+fetch "$LB/esp-idf" "$IDF_REPO" "$IDF_SHA"
+# IDF_VER (compiled into the libraries) comes from "git describe": fetch the tag too.
+git -C "$LB/esp-idf" fetch -q --depth 1 origin "refs/tags/$IDF_TAG:refs/tags/$IDF_TAG"
+[ "$(git -C "$LB/esp-idf" rev-parse "$IDF_TAG^{commit}")" = "$IDF_SHA" ] || { echo "$IDF_TAG is not $IDF_SHA" >&2; exit 1; }
+git -C "$LB/esp-idf" submodule update -q --init --recursive --depth 1 --jobs 8
+echo "esp-idf: $(git -C "$LB/esp-idf" describe --tags --match 'v*.*')"
+
+step "Pin managed components, add the PM options"
+python3 "$REPO/scripts/pin_components.py" "$LB/main/idf_component.yml" \
+  "$REPO/shipped/$CORE_VERSION/versions.txt" "$ESP32_CAMERA_SHA"
+cat "$REPO/configs/defconfig.pm" >> "$LB/configs/defconfig.$TARGET"
+git -C "$LB" diff --stat
+
+step "Install the ESP-IDF tools for $TARGET"
+"$LB/esp-idf/install.sh" "$TARGET"
+
+step "Build (lib-builder: ./build.sh -s -t $TARGET)"
+(
+  cd "$LB"
+  # tools/config.sh builds clone and push URLs from these; this build clones and pushes nothing.
+  unset GITHUB_TOKEN GITHUB_REPOSITORY_OWNER
+  export IDF_PATH=$LB/esp-idf
+  # shellcheck disable=SC1091
+  . "$IDF_PATH/export.sh" > /dev/null
+  ./build.sh -s -t "$TARGET"
+)
+fi
+built=$LB/out/tools/esp32-arduino-libs
+
+step "Guards"
+mkdir -p "$DIST/actual"
+cp "$built/versions.txt" "$DIST/actual/versions.txt"
+cp "$built/$TARGET/dependencies.lock" "$DIST/actual/dependencies.lock"
+fail=0
+python3 "$REPO/scripts/check_versions.py" "$REPO/shipped/$CORE_VERSION/versions.txt" "$built/versions.txt" || fail=1
+"$REPO/scripts/check_config.sh" "$REPO/shipped/$CORE_VERSION" "$built/$TARGET" "$REPO/expected" "$DIST/actual" || fail=1
+if diff -u "$REPO/expected/dependencies.lock" "$built/$TARGET/dependencies.lock"; then
+  echo "check_lock: OK, every managed component has the reviewed version and component hash"
+else
+  echo "check_lock: FAIL, dependencies.lock differs from expected/dependencies.lock" >&2; fail=1
+fi
+[ $fail = 0 ] || { echo "guards: FAIL (actual files in $DIST/actual)" >&2; exit 1; }
+
+step "Package"
+"$REPO/scripts/package.sh" "$LB" "$DIST"
+
+step "Index"
+python3 "$REPO/scripts/make_index.py" "$REPO/upstream/esp32-$CORE_VERSION.json" "$PM_VERSION" \
+  "$DIST/$ARCHIVE" "$INDEX_URL_BASE$ARCHIVE" "$DIST/package_esp32_pm_index.json"
+echo
+echo "build: OK"
